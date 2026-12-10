@@ -8,7 +8,17 @@ Features:
 3. **3D scanner** — scan an object by rotating it in front of the camera;
    frames are ICP-aligned and fused into a voxel grid, then meshed (surface
    nets) and exported as a **binary STL** ready for any slicer (Cura,
-   PrusaSlicer, Bambu Studio, ...).
+   PrusaSlicer, Bambu Studio, ...). Capture and export are separate buttons,
+   so you can scan in several runs, and **Clear capture** wipes the model.
+   An interactive **3D model view** (drag to rotate, scroll to zoom) previews
+   the fused voxel model. Edge-aware depth smoothing (Kinect_Smoothing style)
+   reduces speckle before fusion.
+4. **Gesture tracking** — a dedicated window shows the depth feed with a
+   skeleton overlay (head/torso/hands) derived from background subtraction;
+   recognises wave / push / hand-raise.
+5. **YOLO object detection** (OpenCV DNN + `models/yolo11n.onnx`) — boxes are
+   drawn on the RGB panel; pick a detection as the **capture area** so only
+   that object is fused into the 3D model.
 
 ```
 ┌──────────────┬──────────────┬──────────────────────┐
@@ -26,7 +36,7 @@ Features:
 |-----|--------|
 | `M` | Cycle mode: **RGB + IR** → RGB only → IR only |
 | `D` | Show/hide the depth panel |
-| `R` | Start/stop a 3D scan (exports an STL when stopped) |
+| `R` | Start/stop a 3D capture (the model is kept — export via the console) |
 | `ESC` / `Q` | Quit |
 
 ## 3D scanning an object
@@ -39,10 +49,18 @@ Features:
    panel shows the fused model growing; the window title shows the point/voxel
    count. Move *slowly* — frames are aligned by ICP and large motion between
    frames gets rejected.
-3. Press `R` again to **stop**. The voxel grid is meshed and written to
-   `kinect_scan_<timestamp>.stl` in the working directory (also printed to the
-   terminal and the window title). Quitting mid-scan exports automatically.
-4. Open the STL in your slicer. It is in **meters** — most slicers will ask or
+3. Press `R` again to **stop** — the model is *kept*, so you can resume with
+   another run. Use **Export STL** in the 3D Scan console section to write
+   `out/kinect_scan_<timestamp>.stl`; **Clear capture** wipes the model and
+   starts fresh. Quitting mid-capture does not lose the model.
+4. Optionally enable **Object Detection (YOLO)** in the console, point the
+   camera at the object, and click **Set capture area** on its detection —
+   only pixels inside that box are fused (the box is drawn on the RGB panel
+   and the depth panel; depth is RGB-aligned during scans, so the same box
+   selects the depth region).
+5. Open **Show 3D model view** to inspect the fused voxels interactively
+   (drag rotates, scroll zooms, brighter/warmer = nearer).
+6. Open the STL in your slicer. It is in **meters** — most slicers will ask or
    scale it; if your object comes out tiny/huge, scale it in the slicer
    (typical real-world sizes: a mug ≈ 0.1 m tall).
 

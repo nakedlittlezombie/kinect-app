@@ -61,6 +61,53 @@ void ObjectScanner::reset() {
     occupied_.clear();
 }
 
+void ObjectScanner::setCaptureArea(const CaptureArea& a) {
+    area_ = a;
+    area_.x0 = std::max(0, std::min(a.x0, 639));
+    area_.y0 = std::max(0, std::min(a.y0, 479));
+    area_.x1 = std::max(0, std::min(a.x1, 639));
+    area_.y1 = std::max(0, std::min(a.y1, 479));
+    if (area_.x1 < area_.x0) std::swap(area_.x0, area_.x1);
+    if (area_.y1 < area_.y0) std::swap(area_.y0, area_.y1);
+    hasArea_ = true;
+}
+
+void ObjectScanner::clearCaptureArea() { hasArea_ = false; }
+
+namespace {
+// Edge-aware 3x3 smoothing (Kinect_Smoothing style): each valid pixel is
+// replaced by the mean of itself and valid 8-neighbours whose depth is within
+// kSmoothDelta of it, so speckle goes away but object edges stay sharp.
+constexpr uint16_t kSmoothDelta = 60;   // mm
+void smoothDepthFrame(const uint16_t* src, std::vector<uint16_t>& dst) {
+    dst.assign(640 * 480, 0);
+    for (int v = 0; v < 480; ++v) {
+        for (int u = 0; u < 640; ++u) {
+            const uint16_t c = src[v * 640 + u];
+            if (c < 250 || c > 4000) { dst[v * 640 + u] = c; continue; }
+            uint32_t sum = c;
+            int n = 1;
+            for (int dv = -1; dv <= 1; ++dv) {
+                const int vv = v + dv;
+                if (vv < 0 || vv >= 480) continue;
+                for (int du = -1; du <= 1; ++du) {
+                    if (du == 0 && dv == 0) continue;
+                    const int uu = u + du;
+                    if (uu < 0 || uu >= 640) continue;
+                    const uint16_t nb = src[vv * 640 + uu];
+                    if (nb < 250 || nb > 4000) continue;
+                    const int diff = (int)nb - (int)c;
+                    if (diff < -(int)kSmoothDelta || diff > (int)kSmoothDelta) continue;
+                    sum += nb;
+                    ++n;
+                }
+            }
+            dst[v * 640 + u] = (uint16_t)(sum / n);
+        }
+    }
+}
+} // namespace
+
 void ObjectScanner::insertVoxel(const Pt& p, float voxelMm) {
     const int vx = (int)std::lround(p.x * 1000.0f / voxelMm);
     const int vy = (int)std::lround(p.y * 1000.0f / voxelMm);
@@ -69,12 +116,25 @@ void ObjectScanner::insertVoxel(const Pt& p, float voxelMm) {
 }
 
 bool ObjectScanner::addFrame(const uint16_t* depthMM) {
-    // Project every second pixel into camera-frame points (meters).
+    // Optional edge-aware pre-smoothing (see smoothDepthFrame).
+    std::vector<uint16_t> smoothed;
+    const uint16_t* frame = depthMM;
+    if (smoothDepth_) {
+        smoothDepthFrame(depthMM, smoothed);
+        frame = smoothed.data();
+    }
+
+    // Project every second pixel inside the capture area into camera-frame
+    // points (meters). With no area set, that is the full frame.
+    const int uMin = hasArea_ ? area_.x0 : 0;
+    const int uMax = hasArea_ ? area_.x1 : 639;
+    const int vMin = hasArea_ ? area_.y0 : 0;
+    const int vMax = hasArea_ ? area_.y1 : 479;
     std::vector<Pt> pts;
     pts.reserve(20000);
-    for (int v = 0; v < 480; v += 2) {
-        for (int u = 0; u < 640; u += 2) {
-            const uint32_t mm = depthMM[v * 640 + u];
+    for (int v = vMin - (vMin % 2); v <= vMax; v += 2) {
+        for (int u = uMin - (uMin % 2); u <= uMax; u += 2) {
+            const uint32_t mm = frame[v * 640 + u];
             if (mm < 250 || mm > 3500) continue;  // no return / out of range
             const float z = mm / 1000.0f;
             pts.push_back(Pt{ (u - kCx) * z / kFx,

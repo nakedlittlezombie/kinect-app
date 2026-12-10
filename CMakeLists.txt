@@ -12,6 +12,9 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
 pkg_check_modules(ALSA REQUIRED alsa)
 
+# OpenCV (core/imgproc/dnn) powers YOLO object detection (src/yolo.cpp).
+find_package(OpenCV REQUIRED COMPONENTS core imgproc dnn)
+
 # libfreenect does not ship a CMake config package; locate it manually.
 find_path(FREENECT_INCLUDE_DIR NAMES libfreenect/libfreenect.h)
 find_library(FREENECT_SYNC_LIBRARY NAMES freenect_sync)
@@ -37,6 +40,7 @@ add_executable(kinect-app
   src/scanner.cpp
   src/mic.cpp
   src/gestures.cpp
+  src/yolo.cpp
   third_party/freenect_sync/libfreenect_sync.c  # vendored sync wrapper (+ get_ctx accessor)
   ${IMGUI_DIR}/imgui.cpp
   ${IMGUI_DIR}/imgui_draw.cpp
@@ -53,6 +57,7 @@ target_include_directories(kinect-app PRIVATE
   ${FREENECT_INCLUDE_DIR}
   ${SDL2_INCLUDE_DIRS}
   ${ALSA_INCLUDE_DIRS}
+  ${OpenCV_INCLUDE_DIRS}
 )
 
 target_link_libraries(kinect-app PRIVATE
@@ -60,6 +65,7 @@ target_link_libraries(kinect-app PRIVATE
   ${FREENECT_LIBRARY}
   ${SDL2_LIBRARIES}
   ${ALSA_LIBRARIES}
+  ${OpenCV_LIBS}
   Threads::Threads
 )
 

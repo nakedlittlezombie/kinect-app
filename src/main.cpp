@@ -23,6 +23,7 @@
 #include "scanner.hpp"
 #include "gestures.hpp"
 #include "mic.hpp"
+#include "yolo.hpp"
 
 #include <SDL2/SDL.h>
 #include <imgui.h>
@@ -174,7 +175,13 @@ struct UiState {
     float manualFarM = 4.0f;
     float depthZoom = 1.0f;          // digital zoom for the depth panel
     bool gestureTrack = false;       // depth-based skeleton / gesture tracking
-    bool showVoxelMap = false;       // top-down voxel occupancy view
+    bool showGestureWin = false;     // dedicated gesture/skeleton window
+    bool showVoxelMap = false;       // interactive 3D model view window
+    bool yoloOn = false;             // YOLO object detection on RGB frames
+    bool depthSmooth = true;         // edge-aware depth smoothing before fusion
+    float viewYaw = 0.7f;            // 3D model view orientation (radians)
+    float viewPitch = 0.35f;
+    float viewZoom = 1.0f;
 };
 } // namespace
 
@@ -236,7 +243,7 @@ int main(int argc, char** argv) {
     makePanel(irTex);
     makePanel(depthTex);
     SDL_Texture* voxelTex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB24,
-                                              SDL_TEXTUREACCESS_STREAMING, 320, 320);
+                                              SDL_TEXTUREACCESS_STREAMING, 480, 480);
 
     // ---- scratch buffers ----------------------------------------------------
     std::vector<uint8_t> rgbBuf((size_t)kPanelW * kPanelH * 3);
@@ -250,13 +257,18 @@ int main(int argc, char** argv) {
     std::vector<float> depthMm((size_t)kPanelW * kPanelH);  // scratch: per-pixel distance (mm)
     float dispLoMm = 0.0f, dispHiMm = 0.0f;                 // current colour mapping range
     int dispValidPct = 0;                                    // % of pixels with valid depth
-    std::vector<uint8_t> voxelRgb(320 * 320 * 3);           // top-down voxel map raster
+    std::vector<uint8_t> voxelRgb(480 * 480 * 3);           // 3D model view raster
     size_t lastVoxelCount = 0;
     uint32_t lastVoxelBuild = 0;
+    float lastViewYaw = -99.0f, lastViewPitch = -99.0f, lastViewZoom = -99.0f;
 
     // ---- scanner ------------------------------------------------------------
     kinect::ObjectScanner scanner;
     kinect::GestureTracker gestures;
+    kinect::YoloDetector yolo;
+    std::vector<kinect::Detection> dets;      // latest YOLO results
+    Uint32 lastYoloRun = 0;
+    ImVec2 dragPrev(-1.0f, -1.0f);            // 3D view mouse-drag tracking
     UiState st;
 
     auto setStatus = [&](std::string s) {
@@ -283,20 +295,23 @@ int main(int argc, char** argv) {
         }
     };
 
+    // Capture and export are separate: Start/Stop only pause the capture so
+    // the model survives and further runs fuse into it; "Clear capture" wipes.
     auto startScan = [&]() {
         if (st.scanning) return;
-        scanner.reset();
         capture.setDepthEnabled(true);
         capture.setDepthRegistered(true);   // mm, RGB-aligned
         st.showDepth = true;
         st.scanning = true;
-        setStatus("[scan] started - rotate/move the object slowly");
+        setStatus(scanner.hasModel()
+                      ? "[scan] capture resumed - new frames fuse into the existing model"
+                      : "[scan] capture started - rotate/move the object slowly");
     };
     auto stopScan = [&]() {
         if (!st.scanning) return;
         st.scanning = false;
         capture.setDepthRegistered(false);  // back to raw codes
-        exportScan();
+        setStatus("[scan] capture paused - model kept; use Export STL or Clear capture");
     };
 
     auto setCaptureMode = [&](kinect::CaptureMode m) { capture.setMode(m); };
@@ -347,6 +362,7 @@ int main(int argc, char** argv) {
     int frameCount = 0;
     float curTilt = 0.0f;
     Uint32 lastTiltPoll = 0;
+    int wheelDelta = 0;                      // accumulated mouse-wheel ticks
 
     auto updateTitle = [&]() {
         char buf[512];
@@ -365,6 +381,7 @@ int main(int argc, char** argv) {
         while (SDL_PollEvent(&ev)) {
             ImGui_ImplSDL2_ProcessEvent(&ev);
             if (ev.type == SDL_QUIT) quit = true;
+            if (ev.type == SDL_MOUSEWHEEL) wheelDelta += ev.wheel.y;
         }
 
         ImGui_ImplSDLRenderer2_NewFrame();
@@ -386,6 +403,15 @@ int main(int argc, char** argv) {
             capture.takeLatestRgb(rgbBuf.data())) {
             SDL_UpdateTexture(rgbTex, nullptr, rgbBuf.data(), kPanelW * 3);
             ++framesThisSecond;
+            // YOLO runs on the RGB feed, throttled to ~6 Hz (inference is pricey).
+            if (st.yoloOn && yolo.loaded()) {
+                const Uint32 yt = SDL_GetTicks();
+                if (yt - lastYoloRun >= 160) {
+                    lastYoloRun = yt;
+                    yolo.detect(rgbBuf.data(), kPanelW, kPanelH);
+                    dets = yolo.detections();
+                }
+            }
         }
         if (m != kinect::CaptureMode::RgbOnly && irTex &&
             capture.takeLatestIr(irGray.data())) {
@@ -393,7 +419,7 @@ int main(int argc, char** argv) {
             SDL_UpdateTexture(irTex, nullptr, irRgb.data(), kPanelW * 3);
             ++framesThisSecond;
         }
-        if (st.showDepth || st.scanning) {
+        if (st.showDepth || st.scanning || (st.gestureTrack && st.showGestureWin)) {
             if (capture.takeLatestDepth(depthRaw.data())) {
                 if (st.scanning) scanner.addFrame(depthRaw.data());
                 const uint16_t* d = depthRaw.data();
@@ -532,32 +558,55 @@ int main(int argc, char** argv) {
         // ---- 3D scan ----
         if (ImGui::CollapsingHeader("3D Scan", ImGuiTreeNodeFlags_DefaultOpen)) {
             if (!st.scanning) {
-                if (ImGui::Button("Start scan (R)", ImVec2(150, 0))) startScan();
+                if (ImGui::Button("Start capture (R)", ImVec2(150, 0))) startScan();
             } else {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.25f, 0.2f, 1.0f));
-                if (ImGui::Button("Stop + export STL (R)", ImVec2(150, 0))) stopScan();
+                if (ImGui::Button("Stop capture (R)", ImVec2(150, 0))) stopScan();
                 ImGui::PopStyleColor();
             }
             ImGui::SameLine();
-            if (ImGui::Button("Export STL now") && !st.scanning) exportScan();
-            if (ImGui::Button("Reset model")) { scanner.reset(); setStatus("[scan] model reset"); }
+            if (ImGui::Button("Export STL")) exportScan();
+            ImGui::SameLine();
+            if (ImGui::Button("Clear capture")) {
+                scanner.reset();
+                setStatus("[scan] capture cleared");
+            }
             ImGui::Text("points: %zu", scanner.pointCount());
             ImGui::SameLine();
             ImGui::Text("voxels: %zu", scanner.voxelCount());
-            if (ImGui::Checkbox("Show voxel map (top-down)", &st.showVoxelMap)) {}
-            ImGui::TextWrapped("Rotate or move the object slowly while scanning; "
-                               "the result is written to out/ as a binary STL.");
+            if (ImGui::Checkbox("Smooth depth before fusion", &st.depthSmooth))
+                scanner.setSmoothDepth(st.depthSmooth);
+            if (ImGui::Checkbox("Show 3D model view (interactive)", &st.showVoxelMap)) {}
+            if (scanner.hasCaptureArea()) {
+                const auto a = scanner.captureArea();
+                ImGui::Text("capture area: %d..%d x %d..%d px", a.x0, a.x1, a.y0, a.y1);
+                if (ImGui::Button("Clear capture area")) {
+                    scanner.clearCaptureArea();
+                    setStatus("[scan] capture area cleared - fusing the full frame");
+                }
+            } else {
+                ImGui::TextDisabled("capture area: full frame");
+            }
+            ImGui::TextWrapped("Start/Stop only pauses the capture - the model is kept, so "
+                               "you can scan in several runs. Clear capture wipes it. "
+                               "Set a capture area from a YOLO detection to fuse only "
+                               "that object. Exports write a binary STL to out/.");
         }
 
         // ---- Gestures ----
         if (ImGui::CollapsingHeader("Gestures", ImGuiTreeNodeFlags_DefaultOpen)) {
             if (ImGui::Checkbox("Enable gesture tracking", &st.gestureTrack)) {
-                if (st.gestureTrack) gestures.resetBackground();
+                if (st.gestureTrack) {
+                    gestures.resetBackground();
+                    st.showGestureWin = true;   // open the skeleton window too
+                }
                 setStatus(st.gestureTrack
                               ? "[gestures] tracking on - hold still briefly to learn the background"
                               : "[gestures] tracking off");
             }
             if (st.gestureTrack) {
+                if (ImGui::Checkbox("Show gesture window (skeleton overlay)",
+                                    &st.showGestureWin)) {}
                 if (ImGui::Button("Re-set background")) {
                     gestures.resetBackground();
                     setStatus("[gestures] background cleared");
@@ -574,8 +623,61 @@ int main(int argc, char** argv) {
                     "Skeleton is derived from depth motion (background subtraction + "
                     "blob clustering) - libfreenect has no ML skeleton API for the v1. "
                     "Best with a static background and a person 0.5-3 m away. "
-                    "Recognises wave / push / hand raise; the overlay is drawn on the "
-                    "depth panel (enable it under Cameras if it is hidden).");
+                    "Recognises wave / push / hand raise. The dedicated Gestures window "
+                    "shows the depth feed with the skeleton drawn on top.");
+            }
+        }
+
+        // ---- Object detection (YOLO) ----
+        if (ImGui::CollapsingHeader("Object Detection (YOLO)")) {
+            if (ImGui::Checkbox("Enable detection", &st.yoloOn)) {
+                if (st.yoloOn && !yolo.loaded()) {
+                    std::string err;
+                    if (!yolo.load("models/yolo11n.onnx", &err)) {
+                        // fall back to a copy next to the executable
+                        const std::filesystem::path p =
+                            std::filesystem::path(argv[0]).parent_path() /
+                            "models/yolo11n.onnx";
+                        if (!yolo.load(p.string(), &err)) {
+                            char buf[256];
+                            std::snprintf(buf, sizeof buf,
+                                "[yolo] could not load models/yolo11n.onnx: %s", err.c_str());
+                            setStatus(buf);
+                            st.yoloOn = false;
+                        }
+                    }
+                }
+                setStatus(st.yoloOn ? "[yolo] detection on (models/yolo11n.onnx, 6 Hz)"
+                                    : "[yolo] detection off");
+            }
+            if (st.yoloOn && !yolo.loaded()) {
+                ImGui::TextDisabled("model not loaded - see Status");
+            } else if (st.yoloOn) {
+                if (dets.empty())
+                    ImGui::TextDisabled("no detections - point the camera at an object");
+                for (size_t i = 0; i < dets.size(); ++i) {
+                    ImGui::Text("%s  %.0f%%", dets[i].label.c_str(),
+                                dets[i].confidence * 100.0f);
+                    ImGui::SameLine();
+                    const std::string btnLabel =
+                        "Set capture area##det" + std::to_string(i);
+                    if (ImGui::SmallButton(btnLabel.c_str())) {
+                        kinect::ObjectScanner::CaptureArea a;
+                        a.x0 = (int)(dets[i].x * kPanelW);
+                        a.y0 = (int)(dets[i].y * kPanelH);
+                        a.x1 = (int)((dets[i].x + dets[i].w) * kPanelW);
+                        a.y1 = (int)((dets[i].y + dets[i].h) * kPanelH);
+                        scanner.setCaptureArea(a);
+                        char buf[160];
+                        std::snprintf(buf, sizeof buf,
+                            "[scan] capture area set to the %s box (%d..%d x %d..%d px)",
+                            dets[i].label.c_str(), a.x0, a.x1, a.y0, a.y1);
+                        setStatus(buf);
+                    }
+                }
+                ImGui::TextWrapped("Boxes are drawn on the RGB panel. Depth is "
+                                   "RGB-aligned during captures, so a box also selects "
+                                   "the depth region fused into the 3D model.");
             }
         }
 
@@ -657,37 +759,66 @@ int main(int argc, char** argv) {
         // ================================================================
         //  CAMERA PANELS
         // ================================================================
-        // Rasterises the scanner's occupied voxel grid into a top-down image.
-        // World y is DOWN in the scanner's frame, so brightness = height above
-        // the lowest return.
-        auto buildVoxelMap = [&](uint8_t* dst) {
-            const int W = 320, H = 320;
-            std::fill(dst, dst + (size_t)W * H * 3, 0);
+        // Software-renders the scanner's voxel model with the current view
+        // rotation: yaw/pitch the points, perspective-project, painter's-algorithm
+        // depth-sort, shade near=bright/warm vs far=dim/cool. Throttled rebuild.
+        auto buildModelView = [&](uint8_t* dst) {
+            const int W = 480, H = 480;
+            std::fill(dst, dst + (size_t)W * H * 3, 24);
             const std::vector<kinect::ObjectScanner::Voxel> vox = scanner.voxels();
             if (vox.empty()) return;
-            int xmin = 1 << 30, xmax = -(1 << 30), zmin = 1 << 30, zmax = -(1 << 30);
-            int ymin = 1 << 30, ymax = -(1 << 30);
+            int xmin = 1 << 30, xmax = -(1 << 30), ymin = 1 << 30, ymax = -(1 << 30),
+                zmin = 1 << 30, zmax = -(1 << 30);
             for (const auto& v : vox) {
                 xmin = std::min(xmin, v.x); xmax = std::max(xmax, v.x);
-                zmin = std::min(zmin, v.z); zmax = std::max(zmax, v.z);
                 ymin = std::min(ymin, v.y); ymax = std::max(ymax, v.y);
+                zmin = std::min(zmin, v.z); zmax = std::max(zmax, v.z);
             }
-            const float sx = std::max(1, xmax - xmin);
-            const float sz = std::max(1, zmax - zmin);
-            const float sy = std::max(1, ymax - ymin);
+            // Centred world coordinates in metres (voxels are 4 mm).
+            const float cxm = (xmin + xmax) * 0.5f * 0.004f;
+            const float cym = (ymin + ymax) * 0.5f * 0.004f;
+            const float czm = (zmin + zmax) * 0.5f * 0.004f;
+            const float extent = 0.5f * std::max(
+                { (float)(xmax - xmin), (float)(ymax - ymin), (float)(zmax - zmin) }) * 0.004f;
+            const float radius = std::max(0.05f, extent * 1.4f);
+            const float cyw = std::cos(st.viewYaw), syw = std::sin(st.viewYaw);
+            const float cpit = std::cos(st.viewPitch), spit = std::sin(st.viewPitch);
+            const float dist = radius * 3.0f;               // camera distance (m)
+            const float focal = 0.46f * W * st.viewZoom;    // perspective focal (px)
+            struct P { float sx, syv, depth; uint8_t r, g, b; };
+            std::vector<P> proj;
+            proj.reserve(vox.size());
             for (const auto& v : vox) {
-                const int u = (int)((v.x - xmin) / (float)sx * (W - 1));
-                const int w = (int)((v.z - zmin) / (float)sz * (H - 1));
-                const float t = (float)(v.y - ymin) / sy;   // 0 = highest, 1 = lowest
-                const uint8_t r = (uint8_t)(255.0f * std::min(1.0f, (1.0f - t) * 1.6f));
-                const uint8_t g = (uint8_t)(60.0f + 195.0f * (1.0f - t));
-                const uint8_t b = (uint8_t)(40.0f + 120.0f * t);
-                for (int dy = 0; dy < 2; ++dy)
-                    for (int dx = 0; dx < 2; ++dx) {
-                        const int uu = u + dx, vv = w + dy;
-                        if (uu >= W || vv >= H) continue;
-                        uint8_t* q = dst + ((size_t)vv * W + uu) * 3;
-                        q[0] = r; q[1] = g; q[2] = b;
+                const float x = v.x * 0.004f - cxm;
+                const float y = v.y * 0.004f - cym;
+                const float z = v.z * 0.004f - czm;
+                const float x1 = x * cyw + z * syw;         // yaw about Y
+                const float z1 = -x * syw + z * cyw;
+                const float y2 = y * cpit - z1 * spit;      // pitch about X
+                const float z2 = y * spit + z1 * cpit;
+                const float depth = z2 + dist;
+                if (depth < 0.05f) continue;
+                const float sx = W * 0.5f + focal * x1 / depth;
+                const float syv = H * 0.5f + focal * y2 / depth;
+                if (sx < -4.0f || sx > (float)W + 4.0f ||
+                    syv < -4.0f || syv > (float)H + 4.0f) continue;
+                const float t = std::max(0.0f,
+                    std::min(1.0f, (radius - z2) / (2.0f * radius)));   // 1 = near
+                proj.push_back(P{ sx, syv, depth,
+                    (uint8_t)(50.0f + 205.0f * t),
+                    (uint8_t)(70.0f + 120.0f * t),
+                    (uint8_t)(150.0f - 90.0f * t) });
+            }
+            std::sort(proj.begin(), proj.end(),
+                      [](const P& a, const P& b) { return a.depth > b.depth; });
+            const int dot = vox.size() > 30000 ? 1 : 2;
+            for (const auto& p : proj) {
+                for (int dy = 0; dy < dot; ++dy)
+                    for (int dx = 0; dx < dot; ++dx) {
+                        const int px = (int)p.sx + dx, py = (int)p.syv + dy;
+                        if (px < 0 || py < 0 || px >= W || py >= H) continue;
+                        uint8_t* q = dst + ((size_t)py * W + px) * 3;
+                        q[0] = p.r; q[1] = p.g; q[2] = p.b;
                     }
             }
         };
@@ -776,7 +907,21 @@ int main(int argc, char** argv) {
 
         cameraWindow("RGB Camera", rgbTex, &st.showRgb,
                      "640x480 - color camera (shares the sensor with IR)",
-                     ImVec2(kConsoleW + 24, 8));
+                     ImVec2(kConsoleW + 24, 8), 1.0f,
+                     [&](ImDrawList* dl, ImVec2 org, ImVec2 sz, ImVec2, ImVec2) {
+                         // YOLO detection boxes + labels
+                         for (const auto& d : dets) {
+                             const ImVec2 p0(org.x + d.x * sz.x, org.y + d.y * sz.y);
+                             const ImVec2 p1(org.x + (d.x + d.w) * sz.x,
+                                             org.y + (d.y + d.h) * sz.y);
+                             dl->AddRect(p0, p1, IM_COL32(80, 220, 255, 230), 0.0f, 0, 2.0f);
+                             char lbl[64];
+                             std::snprintf(lbl, sizeof lbl, "%s %.0f%%",
+                                           d.label.c_str(), d.confidence * 100.0f);
+                             dl->AddText(ImVec2(p0.x + 2.0f, p0.y - 17.0f),
+                                         IM_COL32(80, 220, 255, 255), lbl);
+                         }
+                     });
         cameraWindow("IR Camera", irTex, &st.showIr,
                      "640x480 - near-infrared, works in the dark",
                      ImVec2(kConsoleW + 24 + kPanelW + 24, 8));
@@ -786,30 +931,75 @@ int main(int argc, char** argv) {
                      ImVec2(kConsoleW + 24, (float)kPanelH + 68), st.depthZoom,
                      [&](ImDrawList* dl, ImVec2 org, ImVec2 sz, ImVec2 u0, ImVec2 u1) {
                          if (st.gestureTrack) drawSkeleton(dl, org, sz, u0, u1);
+                         if (scanner.hasCaptureArea()) {
+                             const auto a = scanner.captureArea();
+                             const ImVec2 p0 = jointToScreen(org, sz, u0, u1,
+                                                             (float)a.x0, (float)a.y0);
+                             const ImVec2 p1 = jointToScreen(org, sz, u0, u1,
+                                                             (float)(a.x1 + 1),
+                                                             (float)(a.y1 + 1));
+                             dl->AddRect(p0, p1, IM_COL32(255, 220, 60, 230), 0.0f, 0, 2.0f);
+                         }
                      });
 
-        // ---- Voxel map (top-down occupancy of the scanned model) ----
+        // Dedicated gesture window: depth feed + skeleton overlay, independent
+        // of the Depth panel (the user's complaint: no window showed it).
+        cameraWindow("Gestures", depthTex, &st.showGestureWin,
+                     "depth feed + skeleton overlay - gesture tracking",
+                     ImVec2(kConsoleW + 24 + kPanelW + 24, (float)kPanelH + 68), 1.0f,
+                     [&](ImDrawList* dl, ImVec2 org, ImVec2 sz, ImVec2 u0, ImVec2 u1) {
+                         if (st.gestureTrack) drawSkeleton(dl, org, sz, u0, u1);
+                     });
+
+        // ---- 3D model view (interactive: drag = rotate, scroll = zoom) ----
         if (st.showVoxelMap && voxelTex) {
             const uint32_t vt = SDL_GetTicks();
-            if (scanner.voxelCount() != lastVoxelCount || vt - lastVoxelBuild > 300) {
-                buildVoxelMap(voxelRgb.data());
+            const bool viewChanged = st.viewYaw != lastViewYaw ||
+                                     st.viewPitch != lastViewPitch ||
+                                     st.viewZoom != lastViewZoom;
+            if (scanner.voxelCount() != lastVoxelCount || viewChanged ||
+                vt - lastVoxelBuild > 400) {
+                buildModelView(voxelRgb.data());
                 lastVoxelCount = scanner.voxelCount();
+                lastViewYaw = st.viewYaw;
+                lastViewPitch = st.viewPitch;
+                lastViewZoom = st.viewZoom;
                 lastVoxelBuild = vt;
-                SDL_UpdateTexture(voxelTex, nullptr, voxelRgb.data(), 320 * 3);
+                SDL_UpdateTexture(voxelTex, nullptr, voxelRgb.data(), 480 * 3);
             }
             ImGui::SetNextWindowPos(
                 ImVec2(kConsoleW + 24 + 2 * (kPanelW + 32), 8), ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowSize(ImVec2(376, 440), ImGuiCond_FirstUseEver);
-            if (ImGui::Begin("Voxel Map", &st.showVoxelMap)) {
-                ImGui::TextDisabled("top-down: X right, Z down - brighter = higher");
-                const float side = ImGui::GetContentRegionAvail().x;
+            ImGui::SetNextWindowSize(ImVec2(520, 560), ImGuiCond_FirstUseEver);
+            if (ImGui::Begin("3D Model View", &st.showVoxelMap)) {
+                ImGui::TextDisabled("drag: rotate - scroll: zoom - %zu voxels",
+                                    scanner.voxelCount());
+                // Left-drag rotates; wheel (queued from the event loop) zooms.
+                if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup)) {
+                    if (ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+                        const ImVec2 mp = ImGui::GetMousePos();
+                        if (dragPrev.x >= 0.0f) {
+                            st.viewYaw += (mp.x - dragPrev.x) * 0.01f;
+                            st.viewPitch = std::max(-1.5f, std::min(1.5f,
+                                st.viewPitch - (mp.y - dragPrev.y) * 0.01f));
+                        }
+                        dragPrev = mp;
+                    } else {
+                        dragPrev = ImVec2(-1.0f, -1.0f);
+                    }
+                    if (wheelDelta != 0) {
+                        st.viewZoom = std::max(0.25f, std::min(4.0f,
+                            st.viewZoom * (1.0f + 0.12f * (float)wheelDelta)));
+                        wheelDelta = 0;
+                    }
+                }
+                const ImVec2 avail = ImGui::GetContentRegionAvail();
+                const float side = std::max(50.0f, std::min(avail.x, avail.y));
                 ImGui::Image((ImTextureID)(intptr_t)voxelTex, ImVec2(side, side));
                 if (scanner.voxelCount() == 0)
-                    ImGui::TextDisabled("no model yet - start a 3D scan first");
-                else
-                    ImGui::Text("%zu voxels", scanner.voxelCount());
+                    ImGui::TextDisabled("no model yet - start a capture first");
                 ImGui::End();
             }
+            wheelDelta = 0;   // consumed or dropped for this frame
         }
 
         // ---- render ----

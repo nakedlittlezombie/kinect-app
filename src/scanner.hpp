@@ -50,9 +50,23 @@ public:
     bool   hasModel() const { return !occupied_.empty(); }
 
     // Occupied voxels (kFusionVoxelMm grid indices in the first frame's world
-    // coordinate frame) - used by the GUI's top-down voxel map view.
+    // coordinate frame) - used by the GUI's 3D model view.
     struct Voxel { int x, y, z; };
     std::vector<Voxel> voxels() const;
+
+    // Restricts fusion to a pixel rectangle of the 640x480 depth frame
+    // (e.g. derived from a YOLO detection box). Cleared = full frame.
+    struct CaptureArea { int x0 = 0, y0 = 0, x1 = 639, y1 = 479; };
+    void setCaptureArea(const CaptureArea& a);
+    void clearCaptureArea();
+    bool hasCaptureArea() const { return hasArea_; }
+    CaptureArea captureArea() const { return area_; }
+
+    // Edge-aware smoothing of each depth frame before projection (inspired by
+    // intelligent-control-lab/Kinect_Smoothing): valid neighbours within a
+    // small depth delta are averaged, so speckle is reduced without smearing
+    // object edges. Costs ~2 ms per frame.
+    void setSmoothDepth(bool on) { smoothDepth_ = on; }
 
     // Meshes the voxel grid (surface nets) and writes a binary STL.
     // Returns the triangle count, or -1 on failure (err receives a message).
@@ -76,6 +90,9 @@ private:
     std::vector<Pt> worldPts_;                        // aligned model points
     std::unordered_map<uint64_t, uint32_t> alignGrid_; // voxel key -> worldPts_ index
     std::unordered_set<uint64_t> occupied_;          // fusion occupancy grid
+    CaptureArea area_;
+    bool hasArea_ = false;
+    bool smoothDepth_ = true;
 };
 
 } // namespace kinect
