@@ -177,6 +177,7 @@ struct UiState {
     bool gestureTrack = false;       // depth-based skeleton / gesture tracking
     bool showGestureWin = false;     // dedicated gesture/skeleton window
     bool showVoxelMap = false;       // interactive 3D model view window
+    bool pinModelView = true;        // lock 3D model view window position
     bool yoloOn = false;             // YOLO object detection on RGB frames
     bool depthSmooth = true;         // edge-aware depth smoothing before fusion
     float viewYaw = 0.7f;            // 3D model view orientation (radians)
@@ -970,9 +971,15 @@ int main(int argc, char** argv) {
             ImGui::SetNextWindowPos(
                 ImVec2(kConsoleW + 24 + 2 * (kPanelW + 32), 8), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize(ImVec2(520, 560), ImGuiCond_FirstUseEver);
-            if (ImGui::Begin("3D Model View", &st.showVoxelMap)) {
+            // Pinned: the window itself can't be dragged, so left-drag inside it
+            // only rotates the model. Unpin to reposition the window.
+            const ImGuiWindowFlags mvFlags =
+                st.pinModelView ? ImGuiWindowFlags_NoMove : ImGuiWindowFlags(0);
+            if (ImGui::Begin("3D Model View", &st.showVoxelMap, mvFlags)) {
                 ImGui::TextDisabled("drag: rotate - scroll: zoom - %zu voxels",
                                     scanner.voxelCount());
+                ImGui::SameLine(ImGui::GetContentRegionAvail().x - 54.0f);
+                ImGui::Checkbox("Pin", &st.pinModelView);
                 // Left-drag rotates; wheel (queued from the event loop) zooms.
                 if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup)) {
                     if (ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
