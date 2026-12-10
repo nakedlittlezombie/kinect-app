@@ -94,6 +94,15 @@ if [ "$NO_PUSH" -eq 1 ]; then
 fi
 
 echo "==> Pushing to origin/$BRANCH"
-git push -u origin "$BRANCH"
+if ! git push -u origin "$BRANCH" 2>&1; then
+  # Push rejected (remote has commits we don't). Merge them in and retry.
+  echo "==> Push rejected; fetching and merging origin/$BRANCH"
+  git fetch origin "$BRANCH"
+  if ! git pull origin "$BRANCH" --no-rebase --allow-unrelated-histories --no-edit; then
+    echo "!! Merge conflict - resolve it, commit, then run: git push -u origin $BRANCH" >&2
+    exit 1
+  fi
+  git push -u origin "$BRANCH"
+fi
 
 echo "==> Done. Pushed $(git rev-parse --short HEAD) to $REMOTE_URL"
