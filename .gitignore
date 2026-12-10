@@ -1,0 +1,7 @@
+# Build output
+build/
+
+# Scan exports / runtime output
+out/
+*.stl
+kinect_console.ini.bak
