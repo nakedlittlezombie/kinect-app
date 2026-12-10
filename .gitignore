@@ -1,6 +1,9 @@
 # Build output
 build/
 
+# Local-only helper scripts
+push.sh
+
 # Scan exports / runtime output
 out/
 *.stl
