@@ -47,9 +47,18 @@ uint64_t ObjectScanner::voxelKey(int x, int y, int z) {
 std::vector<ObjectScanner::Voxel> ObjectScanner::voxels() const {
     std::vector<Voxel> out;
     out.reserve(occupied_.size());
-    for (uint64_t key : occupied_) {
+    for (const auto& kv : occupied_) {
         Voxel v;
-        unpackKey(key, v.x, v.y, v.z);
+        unpackKey(kv.first, v.x, v.y, v.z);
+        if (kv.second.n > 0) {
+            v.r = (uint8_t)(kv.second.sr / kv.second.n);
+            v.g = (uint8_t)(kv.second.sg / kv.second.n);
+            v.b = (uint8_t)(kv.second.sb / kv.second.n);
+            v.hasColor = true;
+        } else {
+            v.r = v.g = v.b = 128;
+            v.hasColor = false;
+        }
         out.push_back(v);
     }
     return out;
@@ -59,6 +68,32 @@ void ObjectScanner::reset() {
     worldPts_.clear();
     alignGrid_.clear();
     occupied_.clear();
+    clearMotionPrior();
+}
+
+void ObjectScanner::addMotionPrior(const double R[9]) {
+    // Compose: A_new = R * A (the rotation acts on the accumulated frame).
+    if (!motionComp_) return;
+    double A[9];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            A[i * 3 + j] = R[i * 3] * prior_[j] + R[i * 3 + 1] * prior_[3 + j] +
+                           R[i * 3 + 2] * prior_[6 + j];
+    std::memcpy(prior_, A, sizeof(prior_));
+    hasPrior_ = true;
+}
+
+void ObjectScanner::clearMotionPrior() {
+    for (int i = 0; i < 9; ++i) prior_[i] = (i % 4 == 0) ? 1.0 : 0.0;
+    hasPrior_ = false;
+}
+
+float ObjectScanner::motionPriorDeg() const {
+    if (!hasPrior_) return 0.0f;
+    // Angle of the composed rotation: trace(R) = 1 + 2 cos(angle).
+    const double tr = prior_[0] + prior_[4] + prior_[8];
+    const double c = (tr - 1.0) / 2.0;
+    return (float)(std::acos(std::max(-1.0, std::min(1.0, c))) * 57.29578);
 }
 
 void ObjectScanner::setCaptureArea(const CaptureArea& a) {
@@ -108,14 +143,21 @@ void smoothDepthFrame(const uint16_t* src, std::vector<uint16_t>& dst) {
 }
 } // namespace
 
-void ObjectScanner::insertVoxel(const Pt& p, float voxelMm) {
+void ObjectScanner::insertVoxel(const Pt& p, float voxelMm,
+                                const uint8_t* rgb, int /*u*/, int /*v*/) {
     const int vx = (int)std::lround(p.x * 1000.0f / voxelMm);
     const int vy = (int)std::lround(p.y * 1000.0f / voxelMm);
     const int vz = (int)std::lround(p.z * 1000.0f / voxelMm);
-    occupied_.insert(makeKey(vx, vy, vz));
+    VoxelRec& rec = occupied_[makeKey(vx, vy, vz)];
+    if (rgb && rec.n < 64) {   // rgb points at the source pixel; average up
+        rec.sr += rgb[0];      // to 64 colour samples per voxel
+        rec.sg += rgb[1];
+        rec.sb += rgb[2];
+        ++rec.n;
+    }
 }
 
-bool ObjectScanner::addFrame(const uint16_t* depthMM) {
+bool ObjectScanner::addFrame(const uint16_t* depthMM, const uint8_t* rgb24) {
     // Optional edge-aware pre-smoothing (see smoothDepthFrame).
     std::vector<uint16_t> smoothed;
     const uint16_t* frame = depthMM;
@@ -131,7 +173,9 @@ bool ObjectScanner::addFrame(const uint16_t* depthMM) {
     const int vMin = hasArea_ ? area_.y0 : 0;
     const int vMax = hasArea_ ? area_.y1 : 479;
     std::vector<Pt> pts;
+    std::vector<uint32_t> pix;   // parallel: source pixel index (v * 640 + u)
     pts.reserve(20000);
+    pix.reserve(20000);
     for (int v = vMin - (vMin % 2); v <= vMax; v += 2) {
         for (int u = uMin - (uMin % 2); u <= uMax; u += 2) {
             const uint32_t mm = frame[v * 640 + u];
@@ -139,25 +183,45 @@ bool ObjectScanner::addFrame(const uint16_t* depthMM) {
             const float z = mm / 1000.0f;
             pts.push_back(Pt{ (u - kCx) * z / kFx,
                               (v - kCy) * z / kFy, z });
+            pix.push_back((uint32_t)(v * 640 + u));
         }
     }
     if (pts.size() < 400) return false;  // not enough surface in view
 
-    // Align to the accumulated model (identity for the first frame).
+    // Align to the accumulated model. When motion compensation is on and the
+    // accelerometer reports device rotation since the last fused frame, seed
+    // ICP with the inverse of that rotation (the seeded-ICP idea from
+    // ilia-glushchenko/Kinect-3D-Scanner): hand motion is pre-compensated and
+    // ICP only refines the residual.
+    double R0[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    if (motionComp_ && hasPrior_ && !worldPts_.empty()) {
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                R0[i * 3 + j] = prior_[j * 3 + i];   // prior^T
+    }
+    hasPrior_ = false;   // consumed by this frame either way
     float R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     float t[3] = {0, 0, 0};
-    if (!worldPts_.empty() && !alignIcp(pts, R, t)) {
+    if (!worldPts_.empty() && !alignIcp(pts, R0, R, t)) {
         return false;  // device moved too fast / scene changed: skip frame
     }
 
     // Fuse: insert into the occupancy grid and (capped) into the alignment
-    // target cloud + its acceleration grid.
+    // target cloud + its acceleration grid. Each point's source pixel (u,v) is
+    // recovered below so the registered RGB frame can be averaged into the
+    // voxel's colour (VoxelHashing-style coloured fusion).
     const size_t cap = 1500000;
-    for (const Pt& p : pts) {
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const Pt& p = pts[i];
         const Pt q{ R[0] * p.x + R[1] * p.y + R[2] * p.z + t[0],
                     R[3] * p.x + R[4] * p.y + R[5] * p.z + t[1],
                     R[6] * p.x + R[7] * p.y + R[8] * p.z + t[2] };
-        insertVoxel(q, kFusionVoxelMm);
+        // Colour sample from the registered RGB frame at the source pixel.
+        const uint32_t pidx = pix[i];
+        const uint8_t* pixRgb =
+            (rgb24 && pidx < 640u * 480u) ? rgb24 + (size_t)pidx * 3 : nullptr;
+        insertVoxel(q, kFusionVoxelMm, pixRgb,
+                    (int)(pidx % 640), (int)(pidx / 640));
         if (worldPts_.size() < cap) {
             const uint64_t key = makeKey(
                 (int)std::lround(q.x * 1000.0f / kAlignVoxelMm),
@@ -172,7 +236,8 @@ bool ObjectScanner::addFrame(const uint16_t* depthMM) {
     return true;
 }
 
-bool ObjectScanner::alignIcp(const std::vector<Pt>& pts, float R[9], float t[3]) const {
+bool ObjectScanner::alignIcp(const std::vector<Pt>& pts, const double R0[9],
+                             float R[9], float t[3]) const {
     // Subsample the source cloud for speed.
     std::vector<Pt> src;
     src.reserve(pts.size() / 4 + 1);
@@ -184,8 +249,10 @@ bool ObjectScanner::alignIcp(const std::vector<Pt>& pts, float R[9], float t[3])
         src.swap(s2);
     }
 
-    // Current estimate: start at identity, refine over iterations.
-    double cR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    // Current estimate: start at the seeded prior (accelerometer motion
+    // compensation) or identity, refine over iterations.
+    double cR[9];
+    std::memcpy(cR, R0, sizeof(cR));
     double cT[3] = {0, 0, 0};
     const double maxDist = 0.05;  // 5 cm correspondence gate
 
@@ -303,7 +370,7 @@ bool ObjectScanner::alignIcp(const std::vector<Pt>& pts, float R[9], float t[3])
 
 // ---------------------------------------------------------------- meshing
 
-bool ObjectScanner::meshVoxels(const std::unordered_set<uint64_t>& occupied,
+bool ObjectScanner::meshVoxels(const std::unordered_map<uint64_t, VoxelRec>& occupied,
                                Mesh& out, std::string* err) {
     if (occupied.empty()) {
         if (err) *err = "model is empty - nothing was scanned";
@@ -316,9 +383,9 @@ bool ObjectScanner::meshVoxels(const std::unordered_set<uint64_t>& occupied,
     // appear where the surface touches the bounding box.
     int x0 = INT32_MAX, y0 = INT32_MAX, z0 = INT32_MAX;
     int x1 = INT32_MIN, y1 = INT32_MIN, z1 = INT32_MIN;
-    for (uint64_t key : occupied) {
+    for (const auto& kv : occupied) {
         int x, y, z;
-        unpackKey(key, x, y, z);
+        unpackKey(kv.first, x, y, z);
         x0 = std::min(x0, x); y0 = std::min(y0, y); z0 = std::min(z0, z);
         x1 = std::max(x1, x); y1 = std::max(y1, y); z1 = std::max(z1, z);
     }
@@ -335,9 +402,9 @@ bool ObjectScanner::meshVoxels(const std::unordered_set<uint64_t>& occupied,
     auto cIdx = [&](int i, int j, int k) {
         return (size_t)(i * cy * cz + j * cz + k);
     };
-    for (uint64_t key : occupied) {
+    for (const auto& kv : occupied) {
         int x, y, z;
-        unpackKey(key, x, y, z);
+        unpackKey(kv.first, x, y, z);
         corner[cIdx(x - x0 + 1, y - y0 + 1, z - z0 + 1)] = 1;
     }
 
@@ -491,6 +558,67 @@ long ObjectScanner::exportStl(const std::string& path, std::string* err) {
     }
     std::fclose(f);
     return (long)(mesh.tris.size() / 3);
+}
+
+long ObjectScanner::exportPly(const std::string& path, std::string* err) {
+    Mesh mesh;
+    if (!meshVoxels(occupied_, mesh, err)) return -1;
+
+    // Per-vertex colour: average the coloured voxels within one voxel of the
+    // vertex position (grey when no colour data was captured).
+    auto vertexColor = [&](const Pt& p, uint8_t& r, uint8_t& g, uint8_t& b) {
+        const int vx = (int)std::floor(p.x * 1000.0f / kFusionVoxelMm);
+        const int vy = (int)std::floor(p.y * 1000.0f / kFusionVoxelMm);
+        const int vz = (int)std::floor(p.z * 1000.0f / kFusionVoxelMm);
+        uint32_t sr = 0, sg = 0, sb = 0, n = 0;
+        for (int dz = -1; dz <= 1; ++dz)
+        for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+            auto it = occupied_.find(makeKey(vx + dx, vy + dy, vz + dz));
+            if (it == occupied_.end() || it->second.n == 0) continue;
+            sr += it->second.sr; sg += it->second.sg; sb += it->second.sb;
+            n  += it->second.n;
+        }
+        if (n == 0) { r = g = b = 160; return; }
+        r = (uint8_t)(sr / n); g = (uint8_t)(sg / n); b = (uint8_t)(sb / n);
+    };
+
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        if (err) *err = "cannot open " + path;
+        return -1;
+    }
+    const uint32_t nVert = (uint32_t)mesh.verts.size();
+    const uint32_t nTri  = (uint32_t)(mesh.tris.size() / 3);
+    std::string hdr = "ply\nformat binary_little_endian 1.0\n";
+    hdr += "comment kinect-app surface-nets mesh with voxel colour\n";
+    hdr += "element vertex " + std::to_string(nVert) + "\n";
+    hdr += "property float x\nproperty float y\nproperty float z\n";
+    hdr += "property uchar red\nproperty uchar green\nproperty uchar blue\n";
+    hdr += "element face " + std::to_string(nTri) + "\n";
+    hdr += "property list uchar int vertex_indices\nend_header\n";
+    std::fwrite(hdr.data(), 1, hdr.size(), f);
+
+    std::vector<uint8_t> rec;
+    for (const Pt& p : mesh.verts) {
+        uint8_t r, g, b;
+        vertexColor(p, r, g, b);
+        rec.resize(15);
+        float v3[3] = { p.x, p.y, p.z };
+        std::memcpy(rec.data(), v3, sizeof(v3));
+        rec[12] = r; rec[13] = g; rec[14] = b;
+        std::fwrite(rec.data(), 1, rec.size(), f);
+    }
+    for (size_t i = 0; i < mesh.tris.size(); i += 3) {
+        const uint8_t cnt = 3;
+        const int32_t idx[3] = { (int32_t)mesh.tris[i],
+                                 (int32_t)mesh.tris[i + 1],
+                                 (int32_t)mesh.tris[i + 2] };
+        std::fwrite(&cnt, 1, 1, f);
+        std::fwrite(idx, sizeof(idx), 1, f);
+    }
+    std::fclose(f);
+    return (long)nTri;
 }
 
 } // namespace kinect

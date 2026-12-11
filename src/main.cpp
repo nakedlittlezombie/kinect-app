@@ -24,6 +24,7 @@
 #include "gestures.hpp"
 #include "mic.hpp"
 #include "yolo.hpp"
+#include "imu.hpp"
 
 #include <SDL2/SDL.h>
 #include <imgui.h>
@@ -180,6 +181,8 @@ struct UiState {
     bool pinModelView = true;        // lock 3D model view window position
     bool yoloOn = false;             // YOLO object detection on RGB frames
     bool depthSmooth = true;         // edge-aware depth smoothing before fusion
+    bool motionComp = true;          // accelerometer-seeded ICP during scans
+    bool motionOverlay = true;       // tilt/motion readout on the depth panel
     float viewYaw = 0.7f;            // 3D model view orientation (radians)
     float viewPitch = 0.35f;
     float viewZoom = 1.0f;
@@ -252,6 +255,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> irRgb((size_t)kPanelW * kPanelH * 3);
     std::vector<uint16_t> depthRaw(kinect::kDepthPixels);
     std::vector<uint8_t> depthRgb((size_t)kPanelW * kPanelH * 3);
+    bool rgbGot = false;                      // an RGB frame has been received
     std::vector<uint8_t> depthLut;
     buildDepthLut(depthLut);
     bool depthRgbValid = false;
@@ -267,8 +271,10 @@ int main(int argc, char** argv) {
     kinect::ObjectScanner scanner;
     kinect::GestureTracker gestures;
     kinect::YoloDetector yolo;
+    kinect::MotionTracker imu;                // accelerometer motion tracking
     std::vector<kinect::Detection> dets;      // latest YOLO results
     Uint32 lastYoloRun = 0;
+    Uint32 lastImuPoll = 0;
     ImVec2 dragPrev(-1.0f, -1.0f);            // 3D view mouse-drag tracking
     UiState st;
 
@@ -296,6 +302,25 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto exportPly = [&]() {
+        if (!scanner.hasModel()) {
+            setStatus("[scan] nothing to export - no voxels captured");
+            return;
+        }
+        std::string path = "out/kinect_scan_" + timeStamp() + ".ply";
+        std::string err;
+        const long n = scanner.exportPly(path, &err);
+        if (n > 0) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                "[scan] exported %ld coloured points (%zu voxels) -> %s",
+                n, scanner.voxelCount(), path.c_str());
+            setStatus(buf);
+        } else {
+            setStatus("[scan] PLY export failed: " + err);
+        }
+    };
+
     // Capture and export are separate: Start/Stop only pause the capture so
     // the model survives and further runs fuse into it; "Clear capture" wipes.
     auto startScan = [&]() {
@@ -304,6 +329,8 @@ int main(int argc, char** argv) {
         capture.setDepthRegistered(true);   // mm, RGB-aligned
         st.showDepth = true;
         st.scanning = true;
+        scanner.clearMotionPrior();   // prior is relative to the first fused frame
+        imu.discardPending();
         setStatus(scanner.hasModel()
                       ? "[scan] capture resumed - new frames fuse into the existing model"
                       : "[scan] capture started - rotate/move the object slowly");
@@ -398,10 +425,29 @@ int main(int argc, char** argv) {
             if (ImGui::IsKeyPressed(ImGuiKey_R)) { st.scanning ? stopScan() : startScan(); }
         }
 
+        // ---- accelerometer polling (~12 Hz) -------------------------------
+        // Feeds the motion tracker; while scanning, each device rotation is
+        // composed into the scanner's ICP prior (motion compensation).
+        {
+            const Uint32 it = SDL_GetTicks();
+            if (it - lastImuPoll >= 80) {
+                lastImuPoll = it;
+                float ax = 0, ay = 0, az = 0;
+                if (capture.getAccel(ax, ay, az)) {
+                    imu.update(ax, ay, az);
+                    if (st.scanning && st.motionComp) {
+                        double Rr[9];
+                        if (imu.relativeRotation(Rr)) scanner.addMotionPrior(Rr);
+                    }
+                }
+            }
+        }
+
         // ---- pull frames, update textures ----
         const kinect::CaptureMode m = capture.mode();
         if (m != kinect::CaptureMode::IrOnly && rgbTex &&
             capture.takeLatestRgb(rgbBuf.data())) {
+            rgbGot = true;
             SDL_UpdateTexture(rgbTex, nullptr, rgbBuf.data(), kPanelW * 3);
             ++framesThisSecond;
             // YOLO runs on the RGB feed, throttled to ~6 Hz (inference is pricey).
@@ -422,7 +468,10 @@ int main(int argc, char** argv) {
         }
         if (st.showDepth || st.scanning || (st.gestureTrack && st.showGestureWin)) {
             if (capture.takeLatestDepth(depthRaw.data())) {
-                if (st.scanning) scanner.addFrame(depthRaw.data());
+                // Registered depth is RGB-aligned: pass the latest RGB frame
+                // so fused voxels carry colour (used by the PLY export + view).
+                if (st.scanning)
+                    scanner.addFrame(depthRaw.data(), rgbGot ? rgbBuf.data() : nullptr);
                 const uint16_t* d = depthRaw.data();
                 uint8_t* out = depthRgb.data();
                 const bool mmInput = st.scanning || capture.depthRegistered();
@@ -568,6 +617,8 @@ int main(int argc, char** argv) {
             ImGui::SameLine();
             if (ImGui::Button("Export STL")) exportScan();
             ImGui::SameLine();
+            if (ImGui::Button("Export PLY")) exportPly();
+            ImGui::SameLine();
             if (ImGui::Button("Clear capture")) {
                 scanner.reset();
                 setStatus("[scan] capture cleared");
@@ -588,10 +639,37 @@ int main(int argc, char** argv) {
             } else {
                 ImGui::TextDisabled("capture area: full frame");
             }
+            if (ImGui::Checkbox("Motion compensation (accelerometer)", &st.motionComp))
+                scanner.setMotionCompensation(st.motionComp);
             ImGui::TextWrapped("Start/Stop only pauses the capture - the model is kept, so "
                                "you can scan in several runs. Clear capture wipes it. "
                                "Set a capture area from a YOLO detection to fuse only "
-                               "that object. Exports write a binary STL to out/.");
+                               "that object. Exports write a binary STL (geometry) "
+                               "or PLY (coloured points) to out/.");
+        }
+
+        // ---- Motion (accelerometer) ----
+        if (ImGui::CollapsingHeader("Motion (accelerometer)")) {
+            ImGui::Checkbox("Show motion overlay on depth", &st.motionOverlay);
+            const float tilt = imu.tiltFromRestDeg();
+            const float vel  = imu.motionDegS();
+            ImGui::Text("tilt from rest: %.1f deg", tilt);
+            ImGui::Text("motion: %.1f deg/s", vel);
+            const float prior = scanner.motionPriorDeg();
+            if (prior > 0.5f) {
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                    "seeded ICP with %.1f deg of device rotation", prior);
+            }
+            if (vel > 40.0f) {
+                ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f),
+                    "moving fast - pause capture for best fusion");
+            }
+            ImGui::TextWrapped("The KXSD9 3-axis accelerometer tracks device tilt "
+                               "(gravity direction) while you scan. The rotation "
+                               "between depth frames seeds the ICP alignment, so "
+                               "the model stays coherent even if the device moves. "
+                               "Yaw about the lens axis is not observable without "
+                               "a gyroscope.");
         }
 
         // ---- Gestures ----
@@ -805,10 +883,18 @@ int main(int argc, char** argv) {
                     syv < -4.0f || syv > (float)H + 4.0f) continue;
                 const float t = std::max(0.0f,
                     std::min(1.0f, (radius - z2) / (2.0f * radius)));   // 1 = near
-                proj.push_back(P{ sx, syv, depth,
-                    (uint8_t)(50.0f + 205.0f * t),
-                    (uint8_t)(70.0f + 120.0f * t),
-                    (uint8_t)(150.0f - 90.0f * t) });
+                // Shaded colour: real RGB when the voxel captured colour
+                // (VoxelHashing-style colour fusion), else depth-based shading.
+                const float lum = 0.35f + 0.65f * t;
+                if (v.hasColor) {
+                    proj.push_back(P{ sx, syv, depth,
+                        (uint8_t)(v.r * lum), (uint8_t)(v.g * lum), (uint8_t)(v.b * lum) });
+                } else {
+                    proj.push_back(P{ sx, syv, depth,
+                        (uint8_t)(50.0f + 205.0f * t),
+                        (uint8_t)(70.0f + 120.0f * t),
+                        (uint8_t)(150.0f - 90.0f * t) });
+                }
             }
             std::sort(proj.begin(), proj.end(),
                       [](const P& a, const P& b) { return a.depth > b.depth; });
@@ -846,12 +932,19 @@ int main(int argc, char** argv) {
                 if (j.handLX > 0) {
                     const ImVec2 hl = P(j.handLX, j.handLY);
                     dl->AddLine(torso, hl, col, 2.5f);
-                    dl->AddCircleFilled(hl, 6.0f, handCol);
+                    // Confidence-scaled hand dots (kinect-skeleton style).
+                    const float rc = 4.0f + 4.0f * std::min(1.0f, j.handConfL);
+                    const ImU32 hc = IM_COL32(255, 220, 80,
+                        (int)(120.0f + 115.0f * std::min(1.0f, j.handConfL)));
+                    dl->AddCircleFilled(hl, rc, hc);
                 }
                 if (j.handRX > 0) {
                     const ImVec2 hr = P(j.handRX, j.handRY);
                     dl->AddLine(torso, hr, col, 2.5f);
-                    dl->AddCircleFilled(hr, 6.0f, handCol);
+                    const float rc = 4.0f + 4.0f * std::min(1.0f, j.handConfR);
+                    const ImU32 hc = IM_COL32(255, 220, 80,
+                        (int)(120.0f + 115.0f * std::min(1.0f, j.handConfR)));
+                    dl->AddCircleFilled(hr, rc, hc);
                 }
             }
         };
@@ -932,6 +1025,16 @@ int main(int argc, char** argv) {
                      ImVec2(kConsoleW + 24, (float)kPanelH + 68), st.depthZoom,
                      [&](ImDrawList* dl, ImVec2 org, ImVec2 sz, ImVec2 u0, ImVec2 u1) {
                          if (st.gestureTrack) drawSkeleton(dl, org, sz, u0, u1);
+                         if (st.motionOverlay) {
+                             char mbuf[96];
+                             std::snprintf(mbuf, sizeof mbuf,
+                                 "tilt %.1f deg | %.0f deg/s",
+                                 imu.tiltFromRestDeg(), imu.motionDegS());
+                             const ImU32 mcol = imu.motionDegS() > 40.0f
+                                 ? IM_COL32(255, 130, 80, 255)
+                                 : IM_COL32(140, 230, 255, 220);
+                             dl->AddText(ImVec2(org.x + 8.0f, org.y + 8.0f), mcol, mbuf);
+                         }
                          if (scanner.hasCaptureArea()) {
                              const auto a = scanner.captureArea();
                              const ImVec2 p0 = jointToScreen(org, sz, u0, u1,

@@ -98,6 +98,12 @@ public:
     bool setTilt(float degrees);
     bool getTilt(float* outDegrees);
 
+    // ---- Accelerometer -----------------------------------------------------
+    // The v1 Kinect has a 3-axis accelerometer (Kionix KXSD9). getAccel()
+    // returns the gravity vector in the camera frame, in g. libfreenect
+    // delivers it alongside the tilt encoder via the same control message.
+    bool getAccel(float& axG, float& ayG, float& azG);
+
     enum class Led { Off, Green, Red, Yellow, BlinkGreen, BlinkRedYellow };
     bool setLed(Led led);
 

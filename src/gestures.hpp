@@ -26,6 +26,9 @@ public:
         float torsoX = 0, torsoY = 0;
         float handLX = 0, handLY = 0, handRX = 0, handRY = 0;
         float handDepthL = 0, handDepthR = 0;  // nearest depth of hand blobs (mm)
+        // Confidence 0..1 from blob size (kinect-skeleton style: joints carry
+        // a confidence; tiny/noisy blobs are not trusted hands).
+        float handConfL = 0, handConfR = 0;
     };
 
     enum Gesture { GESTURE_NONE = 0, GESTURE_WAVE, GESTURE_PUSH, GESTURE_HAND_RAISE };

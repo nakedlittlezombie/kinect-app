@@ -127,6 +127,16 @@ bool KinectCapture::getTilt(float* outDegrees) {
     return true;
 }
 
+bool KinectCapture::getAccel(float& axG, float& ayG, float& azG) {
+    freenect_raw_tilt_state* st = nullptr;
+    if (freenect_sync_get_tilt_state(&st, deviceIndex_) != 0 || !st) return false;
+    // Raw counts -> g (FREENECT_COUNTS_PER_G = 819, KXSD9 datasheet).
+    axG = (float)st->accelerometer_x / (float)FREENECT_COUNTS_PER_G;
+    ayG = (float)st->accelerometer_y / (float)FREENECT_COUNTS_PER_G;
+    azG = (float)st->accelerometer_z / (float)FREENECT_COUNTS_PER_G;
+    return true;
+}
+
 bool KinectCapture::setLed(Led led) {
     static const freenect_led_options kMap[6] = {
         LED_OFF, LED_GREEN, LED_RED, LED_YELLOW, LED_BLINK_GREEN, LED_BLINK_RED_YELLOW,

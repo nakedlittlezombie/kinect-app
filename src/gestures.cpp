@@ -170,6 +170,7 @@ void GestureTracker::process(const float* mm, int w, int h) {
     float headX = 0, headY = 0;
     bool haveHeadBlob = false;
     bool haveL = false, haveR = false;
+    float handConfL = 0.0f, handConfR = 0.0f;   // blob-size confidence, 0..1
     float handLX = 0, handLY = 0, handRX = 0, handRY = 0;
     float handDL = 0, handDR = 0;
     const float headZoneLo = body.y0 - 0.60f * bh;
@@ -186,12 +187,13 @@ void GestureTracker::process(const float* mm, int w, int h) {
         const bool nearBody = blobs[k].cx > body.x0 - 100.0f && blobs[k].cx < body.x1 + 100.0f &&
                               blobs[k].cy > body.y0 - 160.0f && blobs[k].cy < body.y1 + 60.0f;
         if (!nearBody) continue;
+        const float conf = std::min(1.0f, blobs[k].n / 400.0f);
         if (blobs[k].cx < body.cx && !haveL) {
             handLX = blobs[k].cx; handLY = blobs[k].cy;
-            handDL = blobs[k].minDepth; haveL = true;
+            handDL = blobs[k].minDepth; haveL = true; handConfL = conf;
         } else if (!haveR) {
             handRX = blobs[k].cx; handRY = blobs[k].cy;
-            handDR = blobs[k].minDepth; haveR = true;
+            handDR = blobs[k].minDepth; haveR = true; handConfR = conf;
         }
     }
     if (!haveHeadBlob) {
@@ -207,12 +209,12 @@ void GestureTracker::process(const float* mm, int w, int h) {
     if (!haveL) {
         float ox, oy, od = 0.0f;
         if (centroidSel(body.pix, body.x0, body.x0 + (int)(0.25f * bw), armLo, armHi, ox, oy, od)
-            && std::fabs(ox - headX) > 12.0f) { handLX = ox; handLY = oy; handDL = od; haveL = true; }
+            && std::fabs(ox - headX) > 12.0f) { handLX = ox; handLY = oy; handDL = od; haveL = true; handConfL = 0.5f; }
     }
     if (!haveR) {
         float ox, oy, od = 0.0f;
         if (centroidSel(body.pix, body.x1 - (int)(0.25f * bw), body.x1, armLo, armHi, ox, oy, od)
-            && std::fabs(ox - headX) > 12.0f) { handRX = ox; handRY = oy; handDR = od; haveR = true; }
+            && std::fabs(ox - headX) > 12.0f) { handRX = ox; handRY = oy; handDR = od; haveR = true; handConfR = 0.5f; }
     }
 #ifdef KDEBUG_GESTURES
     { char b2[192];
@@ -239,8 +241,8 @@ void GestureTracker::process(const float* mm, int w, int h) {
     if (haveR) { smooth(joints_.handRX, handRX * kDown); smooth(joints_.handRY, handRY * kDown); }
     joints_.valid = true;
     joints_.haveHands = haveL || haveR;
-    if (haveL) joints_.handDepthL = handDL > 0 ? handDL : 800.0f;
-    if (haveR) joints_.handDepthR = handDR > 0 ? handDR : 800.0f;
+    if (haveL) { joints_.handDepthL = handDL > 0 ? handDL : 800.0f; joints_.handConfL = handConfL; }
+    if (haveR) { joints_.handDepthR = handDR > 0 ? handDR : 800.0f; joints_.handConfR = handConfR; }
 
     // ---- gesture recognition ------------------------------------------------
     // Active hand: the raised one if any, else right, else left.
